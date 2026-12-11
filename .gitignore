@@ -1,0 +1,4 @@
+build/
+smoke/
+qpe/initramfs.cpio
+qpe/fpecatch/

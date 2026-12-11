@@ -1,0 +1,356 @@
+/*
+ * noah-qpe initramfs /init — boot the vendor QPE desktop directly.
+ * (PLAN.md §5.6; product runs replace the vendor busybox-init chain
+ * with this direct chain.)
+ *
+ *   kernel -> /init (this) -> /etc/noah-qpe-init (written to the rootfs
+ *   overlay on EVERY launch, base image untouched) -> /bin/sh
+ *   /etc/runOpie (vendor setup: Qt/QPE env, fixnpkill) -> qpe
+ *
+ * No busybox init, no inittab, no rcS, no respawn loops. This init does
+ * the kernel-side setup once and execs the startup script; the script
+ * finishes the vendor-side setup and execs QPE. The script lives on the
+ * writable qcow2 overlay (rebuilt fresh per launch by
+ * run-noah-virt.sh --fresh), so the base image is never modified.
+ *
+ * Steps:
+ *   1. devtmpfs on /dev; console: /dev/ttyS0 (fallback /dev/console),
+ *      dup'd onto 0/1/2 so the whole chain inherits the serial console
+ *   2. /proc, /sys
+ *   3. root device from /proc/cmdline (fallback /dev/vda), mounted rw
+ *      on /mnt; on failure retry read-only with a loud warning (QPE
+ *      needs a writable root for settings/scratch)
+ *   4. bind-mount /dev /proc /sys into the tree
+ *   5. write /mnt/etc/noah-qpe-init (mode 0755)
+ *   6. chroot("/mnt"), chdir("/"), execve the script (#!/bin/sh)
+ *
+ * Fatal failures print a message to the console and pause forever
+ * (visible on serial; QEMU stays inspectable).
+ *
+ * Build: R1-clean only (PLAN.md decision 19) — zig cc -mcpu=mips32
+ * (musl static, scan-clean; the /opt mips1-libc toolchain's static libc
+ * drags in dead cop1 code that trips the whole-binary scan). See
+ * scripts/build-qpe-initramfs.sh.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <errno.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+/*
+ * The startup script — written to the rootfs overlay at /etc/noah-qpe-init
+ * on every launch. This IS the modified startup script: it replaces the
+ * vendor chain (busybox init -> inittab -> rcS -> runOpie) with
+ * "setup, then execute QPE directly".
+ */
+static const char noah_qpe_script[] =
+	"#!/bin/sh\n"
+	"#\n"
+	"# noah-qpe startup script — written to the rootfs overlay by the\n"
+	"# initramfs /init on EVERY launch (base image untouched; the\n"
+	"# overlay is rebuilt fresh per launch by run-noah-virt.sh --fresh).\n"
+	"#\n"
+	"# Replaces the vendor boot chain (busybox init -> inittab -> rcS ->\n"
+	"# runOpie): the kernel-side setup is already done by /init (proc,\n"
+	"# sysfs, devtmpfs mounted; rootfs mounted rw and bind-mounted into\n"
+	"# this tree). Finish the vendor-side setup, then exec QPE directly\n"
+	"# — no busybox init, no inittab, no respawn loops.\n"
+	"\n"
+	"# HOME=/ exactly like the vendor boot chain (busybox getty shell on\n"
+	"# serial): qpe keeps its registry and per-app settings under\n"
+	"# $HOME/Settings — with HOME=/root those went to /root/Settings and\n"
+	"# qpe never saw the factory /Settings/qpe.conf (FirstUse gate).\n"
+	"export HOME=/\n"
+	"export TERM=linux\n"
+	"\n"
+	"# vendor environment: tslib/alsa paths + LANG=zh_CN (GBK userspace),\n"
+	"# exactly what the vendor login shell sourced\n"
+	". /etc/profile\n"
+	"\n"
+	"# scratch space (the vendor rcS mounted ramfs/tmpfs here)\n"
+	"mkdir -p /tmp /dev/shm 2>/dev/null\n"
+	"\n"
+	"# udisk: the vendor session (qpe -> npdiskcheck) expects /dev/ssfdc1\n"
+	"# and mounts it on /mnt/UsrDisk (the device user-data disk). Link\n"
+	"# our virtio-blk udisk (vdb) to that name so the mount succeeds:\n"
+	"# the IDE (libide.so) keeps its files under /mnt/UsrDisk/Noah-IDE/\n"
+	"# and its file browser lists that directory — without the mount the\n"
+	"# 新建文件 file-browser window never opens.\n"
+	"[ -e /dev/ssfdc1 ] || ln -s /dev/vdb /dev/ssfdc1\n"
+	"\n"
+	"# The vendor turnon display (NMTurnonDisplay, libnmturnon) reads its\n"
+	"# music/pictures from $OPIEDIR/data/system/turnon/... — on the real\n"
+	"# device /opt/QtPalmtop/data is the data volume. Our flattened\n"
+	"# rootfs lacks the link, so the boot animation silently skips;\n"
+	"# link it to /mnt/Data where the assets live.\n"
+	"[ -e /opt/QtPalmtop/data ] || ln -s /mnt/Data /opt/QtPalmtop/data\n"
+	"\n"
+	"# The touch stack reads /Settings/pointercal and applies it to the\n"
+	"# raw touch coordinates. Our jz-ts coords are already in panel space,\n"
+	"# so a vendor calibration matrix would distort them; write a unity\n"
+	"# (identity) matrix instead.\n"
+	"#\n"
+	"# Format: the vendor libqte's TPanel handler (QNP1000TPanelHandler-\n"
+	"# Private -> QCalibratedMouseHandler::readCalibration) reads NINE\n"
+	"# whitespace-separated ints from /mnt/ProgFS/QtPalmtop/Settings/\n"
+	"# pointercal: a b c d e f <divisor> <offx> <offy>; transform() then\n"
+	"# does (a*x+b*y+c)/divisor-offx, (d*x+e*y+f)/divisor-offy. With\n"
+	"# fewer values the divisor stays 0 and the first touch divides by\n"
+	"# zero (qpe SIGFPE; PID 1 -> kernel panic). /mnt/ProgFS/QtPalmtop/\n"
+	"# Settings is a symlink to /Settings, so one seed covers both the\n"
+	"# handler's path and runOpie's [ -f /Settings/pointercal ] gate.\n"
+	"# Identity: a=1, e=1, divisor=1, offsets 0 (panel pixels 1:1).\n"
+	"if [ -d /Settings ] && [ ! -e /Settings/pointercal ]; then\n"
+	"  echo '1 0 0 0 1 0 1 0 0' > /Settings/pointercal\n"
+	"fi\n"
+	"\n"
+	"# tslib (Qt TPanel -> QTSLibHandlerPrivate) reads the evdev\n"
+	"# touchscreen but only emits once a calibration exists; ship a\n"
+	"# default 16.16 affine mapping our 0..4095 abs range onto the\n"
+	"# 320x240 panel so the absolute touch path works out of the box.\n"
+	"if [ ! -e /etc/pointercal ]; then\n"
+	"  echo '5104 0 0 0 3824 0' > /etc/pointercal\n"
+	"fi\n"
+	"\n"
+	"# Factory-provisioned registry key: the vendor Settings volume\n"
+	"# ships qpe.conf with [Startup] FirstUse = 0 (first-use done,\n"
+	"# touch calibrated). Our flattened rootfs does not carry that\n"
+	"# volume; without the key qpe runs the FirstUse calibration\n"
+	"# wizard (blue 点击任意位置将继续 screen) on every boot instead\n"
+	"# of the normal startup/turnon flow. Seed it when missing.\n"
+	"if [ -d /Settings ]; then echo \"SEED: /Settings exists\"; else echo \"SEED: no /Settings\"; fi\n"
+	"# NOTE: the vendor rootfs' /bin/grep is a toy that always exits 0\n"
+	"# (even for no match / missing file), so do not trust grep exit\n"
+	"# statuses here — match with case instead.\n"
+	"case \"$(cat /Settings/qpe.conf 2>/dev/null)\" in\n"
+	"*FirstUse*) echo \"SEED: key present\";;\n"
+	"*)\n"
+	"  printf '[Startup]\\nFirstUse = 0\\n' >> /Settings/qpe.conf\n"
+	"  echo \"SEED: appended\"\n"
+	"  ;;\n"
+	"esac\n"
+	"head -2 /Settings/qpe.conf 2>/dev/null\n"
+	"\n"
+
+	"\n"
+	"# runOpie auto-detects the mouse by grepping usbfs (/proc/bus/usb/\n"
+	"# devices). The emulated TPanel touch path does not currently drive\n"
+	"# the cursor, so the USB mice path is the one that works; pin the\n"
+	"# mouse env to TPanel-first with the mice fallback kept, exactly as\n"
+	"# the working configuration had it. The patched copy of runOpie\n"
+	"# lives on the overlay; the base image is untouched.\n"
+	"# debug shell: only when noah_debugsh is on the kernel cmdline.\n"
+	"# This boot chain has no getty (direct /init -> runOpie -> qpe),\n"
+	"# so the serial has no shell by default; this hook gives one for\n"
+	"# poking at a running desktop (app launches, env, mounts).\n"
+	"# (same broken-grep note as above: match /proc/cmdline with case)\n"
+	"case \"$(cat /proc/cmdline 2>/dev/null)\" in\n"
+	"  *noah_debugsh*) /bin/sh -i </dev/ttyS0 >/dev/ttyS0 2>&1 &;;\n"
+	"esac\n"
+	"\n"
+	"# QWS_MOUSE_PROTO pin: TPanel (the vendor jz-ts touch handler) only,\n"
+	"# exactly like the vendor runOpie's touch branch. The cursor is the\n"
+	"# kernel fbcon cursor during boot (CONFIG_FRAMEBUFFER_CONSOLE +\n"
+	"# console=tty0); at runtime the vendor hides it (calibrated handler)\n"
+	"# and pointing is by touch.\n"
+	"sed -e \"s|QWS_MOUSE_PROTO='USB:/dev/input/mice TPanel:/dev/jz_ts'|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" -e \"s|QWS_MOUSE_PROTO=TPanel:/dev/jz_ts|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" /etc/runOpie > /tmp/runOpie.noah 2>/dev/null && mv /tmp/runOpie.noah /etc/runOpie\n"
+	"# vendor QPE setup + launch: Qt/QPE env, fixnpkill, $OPIEDIR/bin/qpe.\n"
+	"# runOpie has no shebang — invoke the interpreter explicitly.\n"
+	"exec /bin/sh /etc/runOpie\n";
+
+static int console_fd = -1;
+
+static void klog(const char *s)
+{
+	size_t n = strlen(s);
+
+	if (console_fd >= 0)
+		write(console_fd, s, n);
+}
+
+static void die(const char *what)
+{
+	char buf[256];
+	int n;
+
+	n = snprintf(buf, sizeof(buf), "NOAH-INIT: FATAL: %s: %s\n",
+		     what, strerror(errno));
+	if (console_fd >= 0)
+		write(console_fd, buf, n);
+	else if (n > 0)
+		write(2, buf, n);
+	for (;;)
+		pause();
+}
+
+int main(void)
+{
+	const char *rootdev_fallback = "/dev/vda";
+	char cmdline[1024];
+	char rootdev[128];
+	char msg[256];
+	int fd, n, i;
+	ssize_t w;
+	char *argv[] = { "/etc/noah-qpe-init", NULL };
+	char *envp[] = {
+		"PATH=/bin:/sbin:/usr/bin:/usr/sbin",
+		"HOME=/",
+		"TERM=linux",
+		NULL
+	};
+
+	/* 1) devtmpfs, then the serial console as our + inherited stdio */
+	mkdir("/dev", 0755);
+	if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) < 0)
+		die("devtmpfs mount");
+	fd = open("/dev/ttyS0", O_RDWR);
+	if (fd < 0)
+		fd = open("/dev/console", O_RDWR);
+	if (fd >= 0) {
+		console_fd = fd;
+		dup2(fd, 0);
+		dup2(fd, 1);
+		dup2(fd, 2);
+	}
+	klog("NOAH-INIT: noah-qpe initramfs up (direct QPE boot)\n");
+
+	/* 2) proc + sysfs */
+	mkdir("/proc", 0755);
+	if (mount("proc", "/proc", "proc", 0, NULL) < 0)
+		die("proc mount");
+	mkdir("/sys", 0755);
+	if (mount("sysfs", "/sys", "sysfs", 0, NULL) < 0)
+		die("sysfs mount");
+	/* vendor Qt's TPanel path opens /dev/jz_ts; the noah-jzts driver
+	 * registers the misc device as "jz-ts" */
+	symlink("/dev/jz-ts", "/dev/jz_ts");
+
+	/* 3) root device: root= from the cmdline, fallback vda */
+	rootdev[0] = '\0';
+	fd = open("/proc/cmdline", O_RDONLY);
+	if (fd >= 0) {
+		n = read(fd, cmdline, sizeof(cmdline) - 1);
+		close(fd);
+		if (n > 0) {
+			cmdline[n] = '\0';
+			{
+				char *p = strstr(cmdline, "root=");
+
+				if (p) {
+					p += 5;
+					for (i = 0; p[i] && p[i] != ' ' &&
+						     i < (int)sizeof(rootdev) - 1; i++)
+						rootdev[i] = p[i];
+					rootdev[i] = '\0';
+				}
+			}
+		}
+	}
+	if (rootdev[0] == '\0')
+		strcpy(rootdev, rootdev_fallback);
+
+	mkdir("/mnt", 0755);
+	if (mount(rootdev, "/mnt", "ext4", 0, NULL) < 0) {
+		int e = errno;
+
+		n = snprintf(msg, sizeof(msg),
+			     "NOAH-INIT: WARNING: %s rw mount failed (%s), retrying ro\n",
+			     rootdev, strerror(e));
+		klog(msg);
+		if (mount(rootdev, "/mnt", "ext4", MS_RDONLY, NULL) < 0)
+			die("root mount (rw and ro)");
+		klog("NOAH-INIT: WARNING: root mounted READ-ONLY — QPE writes will fail\n");
+	} else {
+		klog("NOAH-INIT: root mounted rw on /mnt\n");
+	}
+
+	/* 4) bind-mount the pseudo file systems into the tree */
+	mkdir("/mnt/dev", 0755);
+	mkdir("/mnt/proc", 0755);
+	mkdir("/mnt/sys", 0755);
+	if (mount("/dev", "/mnt/dev", NULL, MS_BIND, NULL) < 0)
+		die("bind /dev");
+	/* MS_REC: carry the synthesized /proc/bus submounts (usbfs view) */
+	if (mount("/proc", "/mnt/proc", NULL, MS_BIND | MS_REC, NULL) < 0)
+		die("bind /proc");
+	if (mount("/sys", "/mnt/sys", NULL, MS_BIND, NULL) < 0)
+		die("bind /sys");
+
+	/* 5) write the startup script to the (writable) overlay */
+	fd = open("/mnt/etc/noah-qpe-init", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	if (fd < 0)
+		die("create /etc/noah-qpe-init");
+	w = write(fd, noah_qpe_script, strlen(noah_qpe_script));
+	close(fd);
+	if (w != (ssize_t)strlen(noah_qpe_script))
+		die("write /etc/noah-qpe-init");
+	sync();
+	n = snprintf(msg, sizeof(msg),
+		     "NOAH-INIT: wrote /etc/noah-qpe-init (%zd bytes)\n",
+		     strlen(noah_qpe_script));
+	klog(msg);
+
+	/* 5b) Overlay seed copy (base image untouched): the fatal-signal
+	 * catcher, for future bring-up crashes. NOT preloaded by default
+	 * (runOpie's LD_PRELOAD sed was removed once the qpe touch
+	 * "crash" turned out to be the missing 9-int pointercal); re-add
+	 * the sed to re-enable. NOTE: a one-instruction libqte patch used
+	 * to be seeded here too ("dead sample-counter gate" in the NP1000
+	 * handler); it was experimentally UNNECESSARY — the unpatched
+	 * vendor libqte works on this stack — and has been removed. */
+	{
+		static const struct {
+			const char *src;
+			const char *dst;
+			const char *tag;
+		} copies[] = {
+			{ "/usr/lib/libfpecatch.so",
+			  "/mnt/usr/lib/libfpecatch.so", "fpecatch" },
+		};
+		unsigned ci;
+
+		for (ci = 0; ci < sizeof(copies) / sizeof(copies[0]); ci++) {
+			int in, out;
+			char blk[8192];
+			ssize_t r;
+			ssize_t tot = 0;
+
+			in = open(copies[ci].src, O_RDONLY);
+			if (in < 0)
+				continue;
+			out = open(copies[ci].dst, O_WRONLY | O_CREAT |
+				   O_TRUNC, 0644);
+			if (out < 0) {
+				close(in);
+				continue;
+			}
+			while ((r = read(in, blk, sizeof(blk))) > 0) {
+				if (write(out, blk, (size_t)r) != r)
+					break;
+				tot += r;
+			}
+			close(in);
+			close(out);
+			n = snprintf(msg, sizeof(msg),
+				     "NOAH-INIT: %s: seeded %zd bytes\n",
+				     copies[ci].tag, tot);
+			klog(msg);
+		}
+	}
+
+	/* 6) chroot into the vendor tree and exec the startup script */
+	if (chroot("/mnt") < 0)
+		die("chroot");
+	if (chdir("/") < 0)
+		die("chdir");
+	klog("NOAH-INIT: exec /etc/noah-qpe-init\n");
+	execve("/etc/noah-qpe-init", argv, envp);
+	die("execve /etc/noah-qpe-init");
+	return 0;
+}
