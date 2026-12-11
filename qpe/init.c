@@ -195,7 +195,7 @@ static const char noah_qpe_script[] =
 	"      export LD_LIBRARY_PATH=$QTDIR/lib:$OPIEDIR/lib:$OPIEDIR/3rdParty:/lib:/usr/lib:/usr/local/lib\n"
 	"      /opt/QtPalmtop/bin/audio >/dev/null 2>&1 &\n"
 	"    }\n"
-	"    sleep 8\n"
+	"    sleep 3\n"
 	"  done\n"
 	") &\n"
 	"# vendor QPE setup + launch: Qt/QPE env, fixnpkill, $OPIEDIR/bin/qpe.\n"
