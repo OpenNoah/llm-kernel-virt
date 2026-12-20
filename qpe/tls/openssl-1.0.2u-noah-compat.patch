@@ -1,0 +1,97 @@
+--- a/ssl/ssl_lib.c	2026-12-20 15:18:25.472173104 +0000
++++ b/ssl/ssl_lib.c	2026-12-20 15:18:25.476173375 +0000
+@@ -147,6 +147,14 @@
+ #endif
+ #include <stdio.h>
+ #include "ssl_locl.h"
++#ifdef NOAH_COMPAT
++# include <dlfcn.h>
++# ifndef RTLD_DEFAULT
++#  define RTLD_DEFAULT ((void *)0)    /* glibc value; needs _GNU_SOURCE */
++# endif
++# include <sys/types.h>
++# include <sys/socket.h>
++#endif
+ #include "kssl_lcl.h"
+ #include <openssl/objects.h>
+ #include <openssl/lhash.h>
+@@ -999,8 +1007,45 @@
+     return (s->method->ssl_accept(s));
+ }
+ 
++#ifdef NOAH_COMPAT
++/*
++ * Noah vendor-app compatibility (NP1501 Konqueror/Embedded, KDE3 KSSL,
++ * built against OpenSSL 0.9.8): KSSL never sets the TLS server name, and
++ * most servers now refuse a handshake without SNI. If the application did
++ * not set one, take the host name the process resolved for the peer
++ * address: an optional preloaded helper (libnoah-sni.so) records
++ * getaddrinfo() results and exports noah_sni_host(). Without the helper
++ * nothing changes.
++ */
++typedef int (*noah_sni_host_fn)(const struct sockaddr *sa, socklen_t len,
++                                char *buf, size_t size);
++
++static void noah_set_sni(SSL *s)
++{
++    noah_sni_host_fn fn;
++    struct sockaddr_storage ss;
++    socklen_t len = sizeof(ss);
++    char host[256];
++    int fd;
++
++    if (s->server || s->tlsext_hostname != NULL)
++        return;
++    fn = (noah_sni_host_fn)dlsym(RTLD_DEFAULT, "noah_sni_host");
++    if (fn == NULL)
++        return;
++    fd = SSL_get_fd(s);
++    if (fd < 0 || getpeername(fd, (struct sockaddr *)&ss, &len) < 0)
++        return;
++    if (fn((struct sockaddr *)&ss, len, host, sizeof(host)) == 0)
++        SSL_set_tlsext_host_name(s, host);
++}
++#endif
++
+ int SSL_connect(SSL *s)
+ {
++#ifdef NOAH_COMPAT
++    noah_set_sni(s);
++#endif
+     if (s->handshake_func == 0)
+         /* Not properly initialized yet */
+         SSL_set_connect_state(s);
+@@ -1909,6 +1954,21 @@
+         SSLerr(SSL_F_SSL_CTX_NEW, SSL_R_X509_VERIFICATION_SETUP_PROBLEMS);
+         goto err;
+     }
++#ifdef NOAH_COMPAT
++    /*
++     * Noah vendor-app compatibility: KSSL (built against 0.9.8) asks for
++     * the fixed SSLv3 or TLSv1.0 client method, which no current server
++     * accepts. Use the version-flexible client method instead, without
++     * SSLv2/SSLv3, so TLS 1.0-1.2 are negotiated. Option bits the
++     * application sets (e.g. SSL_OP_NO_TLSv1) still apply on top.
++     */
++    {
++        int noah_flex = meth == SSLv3_client_method() ||
++                        meth == TLSv1_client_method();
++
++        if (noah_flex)
++            meth = SSLv23_client_method();
++#endif
+     ret = (SSL_CTX *)OPENSSL_malloc(sizeof(SSL_CTX));
+     if (ret == NULL)
+         goto err;
+@@ -1916,6 +1976,11 @@
+     memset(ret, 0, sizeof(SSL_CTX));
+ 
+     ret->method = meth;
++#ifdef NOAH_COMPAT
++        if (noah_flex)
++            ret->options |= SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3;
++    }
++#endif
+ 
+     ret->cert_store = NULL;
+     ret->session_cache_mode = SSL_SESS_CACHE_SERVER;

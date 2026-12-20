@@ -249,6 +249,17 @@ static const char noah_qpe_script[] =
 	"# and made it race the turnon jingle for the exclusive dsp (the\n"
 	"# jingle-loop symptom). Do not spawn it here; the player is a user\n"
 	"# app, and idle click ticks play through librecorder's own dsp open.\n"
+	"# TLS SNI helper (bound over /usr/lib/libnoah-sni.so by /init with\n"
+	"# the OpenSSL 1.0.2u update): records the host names getaddrinfo()\n"
+	"# resolves so the TLS library can send SNI, which the vendor\n"
+	"# browser never sets. Session-wide; it only wraps getaddrinfo().\n"
+	"# runOpie sets LD_PRELOAD itself (preloadable_libiconv), so append\n"
+	"# $NOAH_PRELOAD there (the edit matches only the vendor line).\n"
+	"# -s: an empty placeholder means the bind did not happen.\n"
+	"if [ -s /usr/lib/libnoah-sni.so ]; then\n"
+	"  export NOAH_PRELOAD=/usr/lib/libnoah-sni.so\n"
+	"fi\n"
+	"sed -e 's|^export LD_PRELOAD=$OPIEDIR/lib/preloadable_libiconv.so$|export LD_PRELOAD=\"$OPIEDIR/lib/preloadable_libiconv.so${NOAH_PRELOAD:+ $NOAH_PRELOAD}\"|' /etc/runOpie > /tmp/runOpie.noah 2>/dev/null && mv /tmp/runOpie.noah /etc/runOpie\n"
 	"# vendor QPE setup + launch: Qt/QPE env, fixnpkill, $OPIEDIR/bin/qpe.\n"
 	"# runOpie has no shebang — invoke the interpreter explicitly.\n"
 	"exec /bin/sh /etc/runOpie\n";
@@ -429,6 +440,41 @@ int main(void)
 			n = snprintf(msg, sizeof(msg),
 				     "NOAH-INIT: %s: seeded %zd bytes\n",
 				     copies[ci].tag, tot);
+			klog(msg);
+		}
+	}
+
+	/* 5c) TLS update (kernel/qpe/tls, carried in this initramfs under
+	 * /noah/tls): bind OpenSSL 1.0.2u over the vendor 0.9.8h libraries
+	 * that the vendor browser (Konqueror/Embedded) dlopen()s, and
+	 * provide the SNI helper preloaded by the startup script. Bind
+	 * mounts keep the vendor files on the base image and the overlay
+	 * as they are; without the files nothing changes. The helper needs
+	 * an (empty) placeholder on the overlay to bind onto. */
+	{
+		static const char *const libs[] = {
+			"libssl.so.0.9.8", "libcrypto.so.0.9.8",
+			"libnoah-sni.so",
+		};
+		unsigned li;
+
+		for (li = 0; li < sizeof(libs) / sizeof(libs[0]); li++) {
+			char src[64], dst[64];
+			struct stat st;
+
+			snprintf(src, sizeof(src), "/noah/tls/%s", libs[li]);
+			snprintf(dst, sizeof(dst), "/mnt/usr/lib/%s", libs[li]);
+			if (stat(src, &st) < 0)
+				continue;
+			if (stat(dst, &st) < 0) {
+				fd = open(dst, O_WRONLY | O_CREAT, 0644);
+				if (fd >= 0)
+					close(fd);
+			}
+			n = snprintf(msg, sizeof(msg), "NOAH-INIT: tls: %s %s\n",
+				     libs[li],
+				     mount(src, dst, NULL, MS_BIND, NULL) < 0 ?
+				     "bind failed" : "bound");
 			klog(msg);
 		}
 	}
