@@ -455,20 +455,71 @@ static void mouse_feed(void)
 	}
 }
 
-static void start_mouse_feed(void)
+/*
+ * NP2150 volume keys. The vendor keypad driver reports KEY_SCALE for + and
+ * KEY_KPCOMMA for -, which the USB keyboards of the machine cannot send (the
+ * first has no HID usage, the second none that QEMU produces). Change the
+ * kernel's keymap of both keyboards, so that F12 is + and F11 is -; the
+ * device has neither key. In the background: the USB devices may still be
+ * on their way, and libqte does not care when it changes.
+ */
+#define HID_KEY_F11	0x70044
+#define HID_KEY_F12	0x70045
+
+static void map_volume_keys(void)
+{
+	static const unsigned int map[][2] = {
+		{ HID_KEY_F11, KEY_KPCOMMA },
+		{ HID_KEY_F12, KEY_SCALE },
+	};
+	char path[32], name[80];
+	unsigned int done = 0;
+	int i, fd, tries, found = 0;
+
+	for (tries = 0; tries < 150 && found < 2; tries++) {
+		for (i = 0; i < 16; i++) {
+			if (done & 1u << i)
+				continue;
+			snprintf(path, sizeof(path), "/dev/input/event%d", i);
+			fd = open(path, O_RDWR | O_CLOEXEC);
+			if (fd < 0)
+				continue;
+			memset(name, 0, sizeof(name));
+			if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) > 0 &&
+			    strstr(name, "Keyboard")) {
+				if (ioctl(fd, EVIOCSKEYCODE, map[0]) < 0 ||
+				    ioctl(fd, EVIOCSKEYCODE, map[1]) < 0)
+					klog("NOAH-INIT: WARNING: no volume keys\n");
+				done |= 1u << i;
+				found++;
+			}
+			close(fd);
+		}
+		if (found < 2)
+			usleep(200 * 1000);
+	}
+	_exit(0);
+}
+
+static int machine_is(const char *model)
 {
 	char compat[128];
 	int fd, n;
 
 	fd = open("/proc/device-tree/compatible", O_RDONLY);
 	if (fd < 0)
-		return;
+		return 0;
 	n = read(fd, compat, sizeof(compat) - 1);
 	close(fd);
 	if (n <= 0)
-		return;
+		return 0;
 	compat[n] = '\0';
-	if (!strstr(compat, "np6800"))
+	return strstr(compat, model) != NULL;
+}
+
+static void start_mouse_feed(void)
+{
+	if (!machine_is("np6800"))
 		return;
 
 	if (mkfifo(MOUSE_FIFO, 0600) < 0 && errno != EEXIST) {
@@ -530,6 +581,8 @@ int main(void)
 	if (access("/proc/device-tree/soc/tcsm@f4000000", F_OK) == 0)
 		symlink("/dev/null", "/dev/tcsm");
 	start_mouse_feed();
+	if (machine_is("np2150") && fork() == 0)
+		map_volume_keys();
 
 	/* 3) root device: root= from the cmdline, fallback vda */
 	rootdev[0] = '\0';
