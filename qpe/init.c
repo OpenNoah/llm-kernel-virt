@@ -245,9 +245,12 @@ static const char noah_qpe_script[] =
 	"# kernel fbcon cursor during boot (CONFIG_FRAMEBUFFER_CONSOLE +\n"
 	"# console=tty0); at runtime the vendor hides it (calibrated handler)\n"
 	"# and pointing is by touch.\n"
+	"# runOpie adds the USB mouse because the kernel lists one (the tablet);\n"
+	"# used together with TPanel, it moves the pointer a second time. The\n"
+	"# NP6800+ writes the line with double quotes.\n"
 	"# The NP6800 has a mouse cursor and ships with relative USB mice; use\n"
 	"# the absolute pointer feed of /init there (see mouse_feed()).\n"
-	"sed -e \"s|QWS_MOUSE_PROTO='USB:/dev/input/mice TPanel:/dev/jz_ts'|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" -e \"s|QWS_MOUSE_PROTO=TPanel:/dev/jz_ts|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" "
+	"sed -e \"s|QWS_MOUSE_PROTO=[\\\"']USB:/dev/input/mice TPanel:/dev/jz_ts[\\\"']|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" -e \"s|QWS_MOUSE_PROTO=TPanel:/dev/jz_ts|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" "
 	"-e \"s|QWS_MOUSE_PROTO='USB:/dev/input/mice Microsoft:/dev/ttyS2'|QWS_MOUSE_PROTO='QVFbMouse:/dev/noah-mouse'|\" /etc/runOpie > /tmp/runOpie.noah 2>/dev/null && mv /tmp/runOpie.noah /etc/runOpie\n"
 	"# NOTE: /opt/QtPalmtop/bin/audio is NOT a headless sound server —\n"
 	"# it is the vendor 诺亚音乐 (Noah Music) player app (its /proc/<pid>/exe\n"
@@ -299,11 +302,12 @@ static void die(const char *what)
 }
 
 /*
- * Absolute pointer for the NP6800 desktop. It is made for a mouse: it shows
- * a cursor and highlights what is under it. Its USB mouse handler only adds
- * up relative motion, and the cursor ended up away from the host pointer
- * when that moved during boot. The touch handler of the other models is
- * absolute, but hides the cursor and ignores a pointer without a button.
+ * Absolute pointer for the NP6800 desktop (not the NP6800+). It is made for
+ * a mouse: it shows a cursor and highlights what is under it. Its USB mouse
+ * handler only adds up relative motion, and the cursor ended up away from
+ * the host pointer when that moved during boot. The touch handler of the
+ * other models is absolute, but hides the cursor and ignores a pointer
+ * without a button.
  *
  * libqte's QVFbMouse handler (made for Qt's virtual framebuffer) has both:
  * it reads { int x, y, buttons } records from the device it is given. Feed
@@ -377,10 +381,18 @@ static void mouse_feed(void)
 	struct pollfd pfd;
 	int out, fd, w = 800, h = 480;
 
-	/* O_RDWR: neither open nor write depends on Qt having it open */
+	/*
+	 * Sleep until Qt opens the FIFO: the NP6800+ has the same machine
+	 * type, but uses its touch screen. Then O_RDWR, so that writing does
+	 * not depend on Qt keeping it open.
+	 */
+	fd = open(MOUSE_FIFO, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		_exit(1);
 	out = open(MOUSE_FIFO, O_RDWR | O_CLOEXEC);
 	if (out < 0)
 		_exit(1);
+	close(fd);
 	fd = open("/dev/fb0", O_RDONLY | O_CLOEXEC);
 	if (fd >= 0) {
 		if (ioctl(fd, FBIOGET_VSCREENINFO, &vi) == 0) {
@@ -465,7 +477,7 @@ static void start_mouse_feed(void)
 	}
 	if (fork() == 0)
 		mouse_feed();
-	klog("NOAH-INIT: tablet feeds " MOUSE_FIFO "\n");
+	klog("NOAH-INIT: " MOUSE_FIFO " is ready\n");
 }
 
 int main(void)
