@@ -39,6 +39,10 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <errno.h>
+#include <poll.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -239,7 +243,10 @@ static const char noah_qpe_script[] =
 	"# kernel fbcon cursor during boot (CONFIG_FRAMEBUFFER_CONSOLE +\n"
 	"# console=tty0); at runtime the vendor hides it (calibrated handler)\n"
 	"# and pointing is by touch.\n"
-	"sed -e \"s|QWS_MOUSE_PROTO='USB:/dev/input/mice TPanel:/dev/jz_ts'|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" -e \"s|QWS_MOUSE_PROTO=TPanel:/dev/jz_ts|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" /etc/runOpie > /tmp/runOpie.noah 2>/dev/null && mv /tmp/runOpie.noah /etc/runOpie\n"
+	"# The NP6800 has a mouse cursor and ships with relative USB mice; use\n"
+	"# the absolute pointer feed of /init there (see mouse_feed()).\n"
+	"sed -e \"s|QWS_MOUSE_PROTO='USB:/dev/input/mice TPanel:/dev/jz_ts'|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" -e \"s|QWS_MOUSE_PROTO=TPanel:/dev/jz_ts|QWS_MOUSE_PROTO='TPanel:/dev/jz_ts'|\" "
+	"-e \"s|QWS_MOUSE_PROTO='USB:/dev/input/mice Microsoft:/dev/ttyS2'|QWS_MOUSE_PROTO='QVFbMouse:/dev/noah-mouse'|\" /etc/runOpie > /tmp/runOpie.noah 2>/dev/null && mv /tmp/runOpie.noah /etc/runOpie\n"
 	"# NOTE: /opt/QtPalmtop/bin/audio is NOT a headless sound server —\n"
 	"# it is the vendor 诺亚音乐 (Noah Music) player app (its /proc/<pid>/exe\n"
 	"# and the relaunch-on-close behaviour prove it; the full sim's\n"
@@ -289,6 +296,176 @@ static void die(const char *what)
 		pause();
 }
 
+/*
+ * Absolute pointer for the NP6800 desktop. It is made for a mouse: it shows
+ * a cursor and highlights what is under it. Its USB mouse handler only adds
+ * up relative motion, and the cursor ended up away from the host pointer
+ * when that moved during boot. The touch handler of the other models is
+ * absolute, but hides the cursor and ignores a pointer without a button.
+ *
+ * libqte's QVFbMouse handler (made for Qt's virtual framebuffer) has both:
+ * it reads { int x, y, buttons } records from the device it is given. Feed
+ * it the USB tablet through a FIFO.
+ */
+#define MOUSE_FIFO	"/dev/noah-mouse"
+#define MOUSE_BACKLOG	4	/* unread records before motion is held back */
+
+/* the kernel's layout: musl's struct timeval is 64-bit */
+struct evdev_event {
+	unsigned long sec, usec;
+	unsigned short type, code;
+	int value;
+};
+
+struct qvfb_mouse {
+	int x, y, buttons;
+};
+
+static int open_tablet(void)
+{
+	char path[32], name[80];
+	int i, fd;
+
+	for (;;) {
+		for (i = 0; i < 16; i++) {
+			snprintf(path, sizeof(path), "/dev/input/event%d", i);
+			fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+			if (fd < 0)
+				continue;
+			memset(name, 0, sizeof(name));
+			if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) > 0 &&
+			    strstr(name, "Tablet"))
+				return fd;
+			close(fd);
+		}
+		usleep(200 * 1000);
+	}
+}
+
+static int tablet_pos(int fd, int axis, int size)
+{
+	struct input_absinfo ai;
+	int pos;
+
+	if (ioctl(fd, EVIOCGABS(axis), &ai) < 0 || ai.maximum <= 0)
+		return size / 2;
+	pos = (ai.value * size + ai.maximum / 2) / ai.maximum;
+	return pos < 0 ? 0 : pos >= size ? size - 1 : pos;
+}
+
+static void tablet_state(int fd, int w, int h, struct qvfb_mouse *m)
+{
+	unsigned char keys[KEY_MAX / 8 + 1];
+
+	memset(keys, 0, sizeof(keys));
+	ioctl(fd, EVIOCGKEY(sizeof(keys)), keys);
+#define IS_DOWN(k)	(keys[(k) / 8] >> ((k) % 8) & 1)
+	/* Qt: LeftButton 1, RightButton 2, MidButton 4 */
+	m->buttons = IS_DOWN(BTN_LEFT) | IS_DOWN(BTN_RIGHT) << 1 |
+		     IS_DOWN(BTN_MIDDLE) << 2;
+	m->x = tablet_pos(fd, ABS_X, w);
+	m->y = tablet_pos(fd, ABS_Y, h);
+}
+
+static void mouse_feed(void)
+{
+	struct fb_var_screeninfo vi;
+	struct qvfb_mouse cur, sent = { -1, -1, 0 };
+	struct evdev_event ev;
+	struct pollfd pfd;
+	int out, fd, w = 800, h = 480;
+
+	/* O_RDWR: neither open nor write depends on Qt having it open */
+	out = open(MOUSE_FIFO, O_RDWR | O_CLOEXEC);
+	if (out < 0)
+		_exit(1);
+	fd = open("/dev/fb0", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (ioctl(fd, FBIOGET_VSCREENINFO, &vi) == 0) {
+			w = vi.xres;
+			h = vi.yres;
+		}
+		close(fd);
+	}
+
+	pfd.fd = open_tablet();
+	pfd.events = POLLIN;
+	tablet_state(pfd.fd, w, h, &cur);
+	for (;;) {
+		int queued = 0, held = 0, i, n;
+
+		if (cur.x != sent.x || cur.y != sent.y ||
+		    cur.buttons != sent.buttons) {
+			/*
+			 * While Qt is busy, keep only the latest position:
+			 * the cursor must not replay old motion afterwards.
+			 * Button changes always go out.
+			 */
+			ioctl(out, FIONREAD, &queued);
+			held = cur.buttons == sent.buttons &&
+			       queued >= MOUSE_BACKLOG * (int)sizeof(cur);
+			if (!held) {
+				if (write(out, &cur, sizeof(cur)) < 0)
+					_exit(1);
+				sent = cur;
+			}
+		}
+
+		if (poll(&pfd, 1, held ? 10 : -1) <= 0)
+			continue;
+		n = read(pfd.fd, &ev, sizeof(ev));
+		if (n < 0 && errno != EAGAIN && errno != EINTR) {
+			close(pfd.fd);
+			pfd.fd = open_tablet();
+			tablet_state(pfd.fd, w, h, &cur);
+			continue;
+		}
+		/* up to the end of one report, so no click is merged away */
+		while (n > 0) {
+			if (ev.type == EV_SYN)
+				break;
+			i = ev.code == BTN_LEFT ? 1 :
+			    ev.code == BTN_RIGHT ? 2 :
+			    ev.code == BTN_MIDDLE ? 4 : 0;
+			if (ev.type == EV_KEY && i)
+				cur.buttons = ev.value ? cur.buttons | i :
+							    cur.buttons & ~i;
+			n = read(pfd.fd, &ev, sizeof(ev));
+		}
+		if (n > 0 && ev.code == SYN_DROPPED) {
+			tablet_state(pfd.fd, w, h, &cur);
+		} else {
+			cur.x = tablet_pos(pfd.fd, ABS_X, w);
+			cur.y = tablet_pos(pfd.fd, ABS_Y, h);
+		}
+	}
+}
+
+static void start_mouse_feed(void)
+{
+	char compat[128];
+	int fd, n;
+
+	fd = open("/proc/device-tree/compatible", O_RDONLY);
+	if (fd < 0)
+		return;
+	n = read(fd, compat, sizeof(compat) - 1);
+	close(fd);
+	if (n <= 0)
+		return;
+	compat[n] = '\0';
+	if (!strstr(compat, "np6800"))
+		return;
+
+	if (mkfifo(MOUSE_FIFO, 0600) < 0 && errno != EEXIST) {
+		klog("NOAH-INIT: WARNING: no " MOUSE_FIFO ", no pointer\n");
+		return;
+	}
+	if (fork() == 0)
+		mouse_feed();
+	klog("NOAH-INIT: tablet feeds " MOUSE_FIFO "\n");
+}
+
 int main(void)
 {
 	const char *rootdev_fallback = "/dev/vda";
@@ -330,6 +507,7 @@ int main(void)
 	/* vendor Qt's TPanel path opens /dev/jz_ts; the noah-jzts driver
 	 * registers the misc device as "jz-ts" */
 	symlink("/dev/jz-ts", "/dev/jz_ts");
+	start_mouse_feed();
 
 	/* 3) root device: root= from the cmdline, fallback vda */
 	rootdev[0] = '\0';
