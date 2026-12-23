@@ -113,7 +113,10 @@ ${T}strip --strip-unneeded -o "$OUT/libnoah-sni.so" "$WORK/libnoah-sni.so"
 
 for f in "$OUT"/*.so*; do
     # 4Kc (MIPS32 R1) safety scan, PLAN.md decision 19
-    r2=$(${T}objdump -d "$f" | grep -cE '\b(ins|ext|dpop|wsbh|seb|seh|rotr)\b' || true)
+    # a failing objdump must stop the build, not count as "nothing found"
+    # -m: objdump does not decode R2 opcodes in a file marked R1
+    ${T}objdump -d -m mips:isa32r2 "$f" > "$WORK/lib.dis"
+    r2=$(grep -cE '\b(ins|ext|dpop|wsbh|seb|seh|rotr|rotrv|ror|rorv)\b' "$WORK/lib.dis" || true)
     # symbol versions must exist in the vendor glibc 2.3.6
     vers=$(readelf -V "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tr '\n' ' ')
     case "$vers" in
