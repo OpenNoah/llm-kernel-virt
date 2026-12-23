@@ -23,14 +23,14 @@
 # Usage: build-tls.sh     (output in kernel/qpe/tls/out; picked up by
 #                          scripts/build-qpe-initramfs.sh)
 # Env: TOOLCHAIN (R1 gcc 11 prefix dir), ROOTFS_IMG (vendor rootfs image),
-#      WORK (scratch dir, default /tmp/opencode/noah-tls)
+#      WORK (scratch dir, default tmp/noah-tls in the workspace)
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 WS=$(cd "$HERE/../../.." && pwd)
 TOOLCHAIN=${TOOLCHAIN:-$HOME/qemu-user/mipsel-linux-11.2.0-8f6af9284450}
 ROOTFS_IMG=${ROOTFS_IMG:-$WS/np1501/np1501-rootfs.img}
-WORK=${WORK:-/tmp/opencode/noah-tls}
+WORK=${WORK:-$WS/tmp/noah-tls}
 OUT="$HERE/out"
 
 OSSL=openssl-1.0.2u
