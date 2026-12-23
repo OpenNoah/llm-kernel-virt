@@ -521,6 +521,14 @@ int main(void)
 	/* vendor Qt's TPanel path opens /dev/jz_ts; the noah-jzts driver
 	 * registers the misc device as "jz-ts" */
 	symlink("/dev/jz-ts", "/dev/jz_ts");
+	/*
+	 * JZ4750 (NP6800+): the vendor driver of /dev/tcsm only switches the
+	 * program that opens it to kernel mode, for access to the TCSM and
+	 * some privileged instructions. QEMU allows these in user mode where
+	 * it has this node, so any file that can be opened will do.
+	 */
+	if (access("/proc/device-tree/soc/tcsm@f4000000", F_OK) == 0)
+		symlink("/dev/null", "/dev/tcsm");
 	start_mouse_feed();
 
 	/* 3) root device: root= from the cmdline, fallback vda */
